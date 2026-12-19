@@ -5,6 +5,9 @@
 # Env (all optional):
 #   OPENWA_DIR   checkout / compose dir        (default /opt/openwa)
 #   OPENWA_PORT  host port for API + dashboard (default 2785)
+#   SERVER_IP    this server's LAN IP, where ERPNext listens (default: first of hostname -I).
+#                Allowed as a webhook target so OpenWA can push chat events to ERPNext;
+#                OpenWA's SSRF guard blocks private addresses otherwise.
 #
 # The first boot generates the admin API key and stores it at
 # /app/data/.api-key inside the openwa-api container. This script never
@@ -18,6 +21,7 @@ step() { echo ""; echo "══════════════════�
 
 OPENWA_DIR="${OPENWA_DIR:-/opt/openwa}"
 OPENWA_PORT="${OPENWA_PORT:-2785}"
+SERVER_IP="${SERVER_IP:-$(hostname -I | awk '{print $1}')}"
 OPENWA_REPO="https://github.com/rmyndharis/OpenWA.git"
 OPENWA_IMAGE="ghcr.io/rmyndharis/openwa:latest"
 CONTAINER="openwa-api"
@@ -69,6 +73,9 @@ services:
       - '0.0.0.0:${OPENWA_PORT}:2785'
     environment:
       - CSP_UPGRADE_INSECURE_REQUESTS=false
+      # ERPNext on this same server receives the chat webhooks (SSPL WhatsApp Settings →
+      # "ERPNext URL for OpenWA" = http://${SERVER_IP}:<ERPNext port>)
+      - SSRF_ALLOWED_HOSTS=${SERVER_IP}
 EOF
 
 # ──────────────────────────────────────────────────────────── start
