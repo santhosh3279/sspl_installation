@@ -10,6 +10,7 @@ with the SSPL_ADMIN_CONFIG environment variable). Created by
 setup_admin_panel.sh.
 """
 
+import ipaddress
 import json
 import os
 import pty
@@ -34,7 +35,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying app.py is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-11-22.1"
+PANEL_VERSION = "2026-12-20.1"
 FEATURES = ("ERP Next Installation suite page with rclone cloud backup setup "
             "covering full and DB-only backups, console-style terminal whose log "
             "is downloadable and whose past runs are browsable, whole-folder "
@@ -45,7 +46,8 @@ FEATURES = ("ERP Next Installation suite page with rclone cloud backup setup "
             "ERPNext HTTP port with automatic site and socket.io update, OpenWA "
             "WhatsApp API install in Docker with Show API key, "
             "RAM monitor page with alerts, per-container and per-process memory, "
-            "and the MariaDB buffer pool size applied live from the panel")
+            "and the MariaDB buffer pool size applied live from the panel, "
+            "OpenWA SSRF allowed hosts editor (chips, checks, Detect ERPNext host, verified restart)")
 
 CONFIG_FILE = os.environ.get("SSPL_ADMIN_CONFIG", "/opt/sspl-admin/config.json")
 with open(CONFIG_FILE) as f:
@@ -119,6 +121,8 @@ INSTALL_ACTIONS = {
     # OpenWA WhatsApp API gateway in Docker. Its admin API key never goes
     # through the job log: /api/openwa/key reads it from the container.
     "install_openwa":  {"label": "Install OpenWA",          "cmd": ["bash", OPENWA_SETUP_SCRIPT or ""]},
+    # Same script, --ssrf-only: change SSRF_ALLOWED_HOSTS and recreate the container.
+    "openwa_ssrf":     {"label": "Update OpenWA allowed hosts", "cmd": ["bash", OPENWA_SETUP_SCRIPT or ""]},
     # Moves the running stack to another external HTTP port: compose file,
     # .env, host_name, and the socket.io Origin check (see the script header).
     "change_port":     {"label": "Change ERP HTTP port",    "cmd": ["bash", CHANGE_PORT_SCRIPT or ""]},
@@ -170,6 +174,13 @@ RESERVED_PORTS = {22, 53, 2785, 3000, 8090}
 OPENWA_DIR = CONFIG.get("openwa_dir", "/opt/openwa")
 OPENWA_PORT = int(CONFIG.get("openwa_port", 2785))
 OPENWA_CONTAINER = "openwa-api"
+# Extra SSRF_ALLOWED_HOSTS entries, kept by install_openwa.sh beside its checkout.
+OPENWA_SSRF_FILE = os.path.join(OPENWA_DIR, ".sspl-ssrf-extra-hosts")
+OPENWA_SSRF_MAX = 20
+# A hostname (OpenWA also takes single-label and underscore names); IPs are
+# checked with ipaddress. No scheme, port, path or wildcard: OpenWA never
+# matches such an entry.
+SSRF_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?)*\.?$")
 
 
 def deployed_http_port():
@@ -534,7 +545,100 @@ def openwa_status():
     ports = [p for p in parts[1:] if p.isdigit()]
     if ports:
         st["port"] = int(ports[0])
+    st["ssrf_allowed"] = _openwa_live_ssrf()
+    st["ssrf_extra"] = openwa_ssrf_extra()
+    st["ssrf_managed"] = _openwa_dir_matches()
+    # What install_openwa.sh writes: this server's IP, then the extras.
+    st["ssrf_server_ip"] = openwa_server_ip()
+    expected, _ = clean_ssrf_hosts(",".join([openwa_server_ip()] + st["ssrf_extra"]))
+    st["ssrf_expected"] = expected or []
     return st
+
+
+def openwa_server_ip():
+    """The LAN IP ERPNext listens on, always allowed as an OpenWA webhook target."""
+    return CONFIG.get("server_ip") or first_ip() or "127.0.0.1"
+
+
+def _openwa_inspect(fmt):
+    try:
+        out = subprocess.run(["docker", "inspect", OPENWA_CONTAINER, "--format", fmt],
+                             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def _openwa_live_ssrf():
+    """SSRF_ALLOWED_HOSTS as the running container has it."""
+    for line in (_openwa_inspect("{{range .Config.Env}}{{println .}}{{end}}") or "").splitlines():
+        if line.startswith("SSRF_ALLOWED_HOSTS="):
+            return [h for h in line.split("=", 1)[1].split(",") if h.strip()]
+    return []
+
+
+def _openwa_dir_matches():
+    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+    d = _openwa_inspect('{{index .Config.Labels "com.docker.compose.project.working_dir"}}')
+    if d is None:
+        return False
+    d = d.strip()
+    return not d or os.path.realpath(d) == os.path.realpath(OPENWA_DIR)
+
+
+def openwa_gateways():
+    """Bridge gateways the openwa-api container sees: from inside it, the host
+    (and ERPNext published on the host) answers on these addresses."""
+    found = []
+    out = _openwa_inspect("{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{$c.Gateway}}{{println}}{{end}}")
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                found.append((parts[0], ipaddress.ip_address(parts[1]).compressed))
+            except ValueError:
+                pass
+    return found
+
+
+def openwa_ssrf_extra():
+    """The extra hosts saved by install_openwa.sh (beyond this server's IP)."""
+    try:
+        with open(OPENWA_SSRF_FILE) as f:
+            return [h for h in f.read().strip().split(",") if h]
+    except OSError:
+        return []
+
+
+def clean_ssrf_hosts(text):
+    """Comma- or space-separated hosts to a list, or (None, error)."""
+    hosts = []
+    for h in re.split(r"[\s,]+", str(text or "").strip()):
+        if not h:
+            continue
+        bare = h[1:-1] if h.startswith("[") and h.endswith("]") else h
+        try:
+            # As the URL parser prints it, or OpenWA never matches the entry.
+            h = ipaddress.ip_address(bare).compressed
+        except ValueError:
+            if re.fullmatch(r"[\d.]+", h):
+                return None, f"'{h}': write the IP address in full, e.g. 172.17.0.1"
+            if "*" in h:
+                return None, f"'{h}': no wildcards — OpenWA matches each host exactly"
+            if "://" in h:
+                return None, f"'{h}': leave out http:// — the host or IP only"
+            if "/" in h:
+                return None, f"'{h}': no CIDR ranges or paths — list each address on its own"
+            if re.fullmatch(r"[^:]+:\d+", h):
+                return None, f"'{h}': leave out the port — OpenWA matches the host only"
+            if not SSRF_HOST_RE.match(h):
+                return None, f"'{h}' is not a hostname or IP address"
+            h = h.rstrip(".").lower()
+        if h not in hosts:
+            hosts.append(h)
+    if len(hosts) > OPENWA_SSRF_MAX:
+        return None, f"at most {OPENWA_SSRF_MAX} hosts"
+    return hosts, None
 
 
 def openwa_api_key():
@@ -1620,6 +1724,19 @@ def api_openwa_key():
     return resp, (500 if err else 200)
 
 
+@app.route("/api/openwa/ssrf-detect")
+@login_required
+def api_openwa_ssrf_detect():
+    """Hosts the ERPNext webhook URL can use, for the Detect ERPNext host button."""
+    ip = openwa_server_ip()
+    out = [{"host": ip, "label": "this server's LAN IP (always allowed)", "always": True}]
+    for net, gw in openwa_gateways():
+        if gw != ip and all(c["host"] != gw for c in out):
+            out.append({"host": gw, "label": f"host as seen from OpenWA (docker network {net})",
+                        "always": False})
+    return jsonify({"candidates": out})
+
+
 @app.route("/api/cron")
 @login_required
 def api_cron():
@@ -1743,10 +1860,19 @@ def api_run(name):
         if err:
             return jsonify({"error": err}), 400
         extra_env = env
+        if name == "openwa_ssrf":
+            extra_args = ["--ssrf-only"]
+            new, _ = clean_ssrf_hosts(f"{openwa_server_ip()},{env.get('SSRF_EXTRA_HOSTS', '')}")
+            audit = (f"OpenWA SSRF_ALLOWED_HOSTS change requested by {session['user']} from "
+                     f"{request.headers.get('X-Real-IP', request.remote_addr)} "
+                     f"at {datetime.now().isoformat(timespec='seconds')}: "
+                     f"{','.join(_openwa_live_ssrf()) or '<empty>'} -> {','.join(new or [])}")
 
     job, err = start_job(name, extra_env, extra_args)
     if err:
         return jsonify({"error": err}), 409
+    if name == "openwa_ssrf":
+        print(audit, flush=True)     # the journal is the panel's audit log; the job log has the outcome
     return jsonify({"ok": True, "label": job["label"]})
 
 
@@ -1811,8 +1937,26 @@ def _install_env(name, data):
     # installed before it (unlike the two below, which read the site name).
     if name in ("install_rclone", "install_adguard"):
         return {}, None
-    if name == "install_openwa":
-        return {"OPENWA_DIR": OPENWA_DIR, "OPENWA_PORT": str(OPENWA_PORT)}, None
+    if name in ("install_openwa", "openwa_ssrf"):
+        # SERVER_IP: the address ERPNext's webhook URL uses, always allowed.
+        env = {"OPENWA_DIR": OPENWA_DIR, "OPENWA_PORT": str(OPENWA_PORT),
+               "SERVER_IP": openwa_server_ip()}
+        # Without the key the script keeps the saved list (reinstall).
+        if "ssrf_hosts" in data:
+            hosts, err = clean_ssrf_hosts(data.get("ssrf_hosts"))
+            if err:
+                return None, err
+            env["SSRF_EXTRA_HOSTS"] = ",".join(hosts)
+        if name == "install_openwa":
+            return env, None
+        if "ssrf_hosts" not in data:
+            return None, "no hosts given"
+        st = openwa_status()
+        if not st["installed"]:
+            return None, "install OpenWA first"
+        if not st["ssrf_managed"]:
+            return None, f"OpenWA was installed from another folder than {OPENWA_DIR}; change its hosts there"
+        return env, None
 
     # Both updaters restart the panel service at the end, which would kill
     # their own job — the flag tells them to defer that restart until after
@@ -2527,6 +2671,13 @@ SETUP_CSS = """
 .guide code{background:var(--track);border-radius:4px;padding:1px 5px;
   font:12px ui-monospace,Menlo,Consolas,monospace}
 .guide .why{border-left:2px solid var(--hairline);padding-left:10px;margin:8px 0;color:var(--muted)}
+/* OpenWA SSRF allowed hosts: chips with the input inline */
+.ssrf{margin:10px 0 0 14px;max-width:760px}
+.ssrf-chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;padding:5px 7px;
+  border:1px solid var(--border);border-radius:6px;background:var(--surface);cursor:text}
+.ssrf-chip{display:inline-flex;align-items:center;gap:2px;font-size:12.5px}
+.ssrf-x{border:0;background:transparent;color:inherit;cursor:pointer;padding:0 3px;font-size:14px;line-height:1}
+.ssrf-chips input{flex:1 1 220px;min-width:160px;border:0;outline:0;background:transparent;color:var(--ink);padding:3px}
 """
 
 INSTALL_HTML = """<!doctype html><html><head><meta charset="utf-8">
@@ -2756,6 +2907,179 @@ async function wireRclone(){
   }catch(e){ msg.textContent = 'request failed'; btn.disabled = false; }
 }
 
+// ---- OpenWA SSRF allowed hosts ----------------------------------------------
+// OpenWA compares each SSRF_ALLOWED_HOSTS entry exactly with a URL's hostname:
+// no scheme, port, path, CIDR or wildcard. The server checks again before
+// saving. refreshSetup() rebuilds the row every 30 s, so the editor's state
+// lives here and ssrfMount() puts chips, the typed text and the focus back.
+let ssrfChips = null, ssrfDraft = '', ssrfNotes = [], ssrfDetected = null, ssrfResult = null, ssrfOw = null;
+const SSRF_IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const SSRF_HOST = /^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$/;
+const ssrfBroad = h => ['localhost', '0.0.0.0', '::', '::1'].includes(h) || h.startsWith('127.') || h.endsWith('.localhost');
+const ssrfMatches = ow => (ow.ssrf_allowed || []).join(',') === (ow.ssrf_expected || []).join(',');
+
+function ssrfParse(raw){
+  let h = String(raw || '').trim().toLowerCase();
+  const notes = [];
+  if (!h) return {error: 'empty'};
+  if (h.includes('*')) return {error: `'${raw}': no wildcards. OpenWA matches each host exactly.`};
+  const scheme = h.match(/^[a-z][a-z0-9+.-]*:\/\//);
+  if (scheme) { h = h.slice(scheme[0].length); notes.push('removed ' + scheme[0]); }
+  if (/^[^@/]*@/.test(h)) { h = h.replace(/^[^@/]*@/, ''); notes.push('removed the user name'); }
+  const slash = h.indexOf('/');
+  if (slash >= 0) {
+    if (!scheme && /^[\d.:a-f[\]]+\/\d{1,3}$/.test(h)) return {error: `'${raw}': no CIDR ranges. List each address on its own.`};
+    h = h.slice(0, slash); notes.push('removed the path');
+  }
+  h = h.replace(/[?#].*$/, '');
+  if (h.startsWith('[')) {
+    const m = h.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (!m) return {error: `'${raw}': not a valid IPv6 address`};
+    if (m[2]) notes.push('removed the port');
+    h = m[1];
+  } else if (/^[^:]+:\d*$/.test(h)) { h = h.replace(/:\d*$/, ''); notes.push('removed the port'); }
+  h = h.replace(/\.$/, '');
+  let host = null;
+  if (SSRF_IPV4.test(h)) host = h;
+  else if (/^[\d.]+$/.test(h)) return {error: `'${raw}': not a valid IPv4 address (four numbers 0-255, for example 172.17.0.1)`};
+  else if (h.includes(':')) {
+    try { host = new URL('http://[' + h + ']/').hostname.slice(1, -1); } catch(e) { host = null; }
+    if (!host) return {error: `'${raw}': not a valid IPv6 address`};
+  } else if (SSRF_HOST.test(h)) host = h;
+  else return {error: `'${raw}': not a hostname or IP address`};
+  return {host, notes};
+}
+
+function ssrfAdd(text){
+  const out = [];
+  for (const raw of String(text || '').split(/[\s,;]+/).filter(Boolean)) {
+    const r = ssrfParse(raw);
+    if (r.error) { out.push({kind: 'crit', text: r.error}); continue; }
+    if (r.notes.length) out.push({kind: 'warn', text: `${raw}: ${r.notes.join(', ')}. Saved as ${r.host}.`});
+    if (ssrfOw && r.host === ssrfOw.ssrf_server_ip) { out.push({kind: '', text: `${r.host} is this server's IP, which is always allowed.`}); continue; }
+    if (ssrfChips.includes(r.host)) continue;
+    if (ssrfChips.length >= 20) { out.push({kind: 'crit', text: 'At most 20 hosts.'}); break; }
+    ssrfChips.push(r.host);
+  }
+  ssrfNotes = out;
+  const ok = !out.some(n => n.kind === 'crit');
+  if (ok) { ssrfDraft = ''; const i = $('#ssrf-input'); if (i) i.value = ''; }
+  ssrfPaint();
+  return ok;
+}
+
+function ssrfHtml(ow){
+  const eff = (ow.ssrf_allowed || []).join(',');
+  let h = `<div class="ssrf"><b style="font-size:13px">SSRF Allowed Hosts</b>
+    <div class="note" style="margin-left:0">Hosts or IPs OpenWA may send webhooks to or fetch media from even though they are
+      private addresses. Exact match only: no port, no http://, no CIDR. Example: 172.17.0.1</div>
+    <div class="note" style="margin-left:0">This server's IP (${esc(ow.ssrf_server_ip)}) is always on the list, for ERPNext.
+      The list also applies to media fetched by URL, so keep it short.</div>
+    <div style="font-size:13px;margin-top:6px">Effective in the container: <code>SSRF_ALLOWED_HOSTS=${esc(eff)}</code> `
+    + (ow.running ? (ssrfMatches(ow) ? '<span class="badge ok">matches the saved list</span>'
+                                     : '<span class="badge miss">differs from the saved list</span>') : '') + `</div>`;
+  if (!ow.ssrf_managed) {
+    return h + `<div class="note" style="margin-left:0;color:var(--warn)">OpenWA was installed from another folder, so the panel cannot change its hosts.</div></div>`;
+  }
+  return h + `<div class="ssrf-chips" id="ssrf-chips"></div>
+    <div id="ssrf-notes"></div><div id="ssrf-broad"></div>
+    <div class="setup-form"><button class="primary" id="ssrf-save">Save and restart OpenWA</button>
+      <button id="ssrf-detect-btn">Detect ERPNext host</button></div>
+    <div id="ssrf-detect"></div><div id="ssrf-result"></div></div>`;
+}
+
+function ssrfPaint(){
+  const box = $('#ssrf-chips');
+  if (!box) return;
+  // Chips first, then the input, which is kept (not rebuilt) so typing is not lost.
+  let input = $('#ssrf-input');
+  if (!input) {
+    input = document.createElement('input');
+    input.id = 'ssrf-input'; input.autocomplete = 'off'; input.setAttribute('aria-label', 'Add a host');
+    input.placeholder = '172.17.0.1 or erp.example.com, then Enter';
+    input.value = ssrfDraft;
+    input.oninput = () => { ssrfDraft = input.value; };
+    input.onkeydown = e => {
+      if (['Enter', ',', ' ', 'Tab'].includes(e.key) && input.value.trim()) { e.preventDefault(); ssrfAdd(input.value); }
+      else if (e.key === 'Backspace' && !input.value && ssrfChips.length) { ssrfChips.pop(); ssrfPaint(); }
+    };
+    input.onblur = () => { if (input.value.trim()) ssrfAdd(input.value); };
+    input.onpaste = e => { e.preventDefault(); ssrfAdd(e.clipboardData.getData('text')); };
+    box.onclick = () => input.focus();
+  }
+  box.querySelectorAll('.ssrf-chip').forEach(c => c.remove());
+  for (const h of ssrfChips) {
+    const c = document.createElement('span');
+    c.className = 'badge ssrf-chip' + (ssrfBroad(h) ? ' miss' : '');
+    c.textContent = h + ' ';
+    const x = document.createElement('button');
+    x.type = 'button'; x.className = 'ssrf-x'; x.textContent = '×'; x.setAttribute('aria-label', 'Remove ' + h);
+    x.onclick = e => { e.stopPropagation(); ssrfChips = ssrfChips.filter(v => v !== h); ssrfPaint(); };
+    c.appendChild(x);
+    box.insertBefore(c, input.parentNode === box ? input : null);
+  }
+  if (input.parentNode !== box) box.appendChild(input);
+  $('#ssrf-notes').innerHTML = ssrfNotes.map(n => `<div class="note" style="margin-left:0;color:${n.kind === 'crit' ? 'var(--crit)' : n.kind === 'warn' ? 'var(--warn)' : 'var(--muted)'}">${esc(n.text)}</div>`).join('');
+  $('#ssrf-broad').innerHTML = ssrfChips.filter(ssrfBroad).map(h => `<div class="note" style="margin-left:0;color:var(--warn)">${esc(h)} is very broad: webhooks and media URLs may then reach this machine's loopback or every address. Allowed, but only add it if you need it.</div>`).join('');
+  const d = ssrfDetected;
+  $('#ssrf-detect').innerHTML = !d ? '' : d.loading ? '<div class="note" style="margin-left:0">Detecting…</div>'
+    : d.error ? `<div class="note" style="margin-left:0;color:var(--crit)">${esc(d.error)}</div>`
+    : d.list.map(c => `<div class="setup-form" style="margin-top:4px"><code>${esc(c.host)}</code><span style="font-size:12.5px;color:var(--muted)">${esc(c.label)}</span>`
+        + (c.always ? '' : `<button class="ssrf-add" data-host="${esc(c.host)}" ${ssrfChips.includes(c.host) ? 'disabled' : ''}>${ssrfChips.includes(c.host) ? 'Added' : 'Add'}</button>`) + '</div>').join('')
+      + `<div class="note" style="margin-left:0">Add the address used in ERPNext's "ERPNext URL for OpenWA". If it is this server's IP, nothing needs adding.</div>`;
+  document.querySelectorAll('.ssrf-add').forEach(b => b.onclick = () => ssrfAdd(b.dataset.host));
+  const r = ssrfResult, ow = ssrfOw || {};
+  $('#ssrf-result').innerHTML = !r ? '' : r.pending
+    ? '<div class="note" style="margin-left:0">Saving and restarting OpenWA… The terminal shows the progress.</div>'
+    : r.rc === 0
+      ? `<div class="note" style="margin-left:0;color:${ssrfMatches(ow) ? 'var(--ok)' : 'var(--warn)'}">Saved ✓ · Restarted ✓ · Effective value ${ssrfMatches(ow) ? 'matches ✓' : 'does not match yet. Reload in a moment.'}</div>`
+      : `<div class="note" style="margin-left:0;color:var(--crit)">The update failed (exit ${esc(r.rc)}). Open the terminal for details.</div>`;
+}
+
+function ssrfMount(ow, hadFocus){
+  ssrfOw = ow;
+  if (!$('#ssrf-chips')) return;
+  if (ssrfChips === null) ssrfChips = [...(ow.ssrf_extra || [])];   // seeded once
+  ssrfPaint();
+  if (hadFocus) { const i = $('#ssrf-input'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+  $('#ssrf-detect-btn').onclick = async () => {
+    ssrfDetected = {loading: true, list: []}; ssrfPaint();
+    try {
+      const r = await fetch('/api/openwa/ssrf-detect'); if (r.status === 401) { location = '/login'; return; }
+      ssrfDetected = {list: (await r.json()).candidates || []};
+    } catch(e) { ssrfDetected = {error: 'Could not detect. Try again.', list: []}; }
+    ssrfPaint();
+  };
+  const save = $('#ssrf-save');
+  if (jobWasActive) save.disabled = true;
+  save.onclick = async () => {
+    const i = $('#ssrf-input');
+    if (i && i.value.trim() && !ssrfAdd(i.value)) return;
+    const broad = ssrfChips.filter(ssrfBroad);
+    const all = [ow.ssrf_server_ip, ...ssrfChips].filter(Boolean).join(', ');
+    if (!confirm('Save the allowed hosts and restart OpenWA?\n\nAllowed after saving: ' + all
+        + (broad.length ? '\n\nWarning: ' + broad.join(', ') + ' is very broad (loopback or every address).' : '')
+        + '\n\nThe OpenWA container is recreated to load the new list. All linked WhatsApp sessions disconnect '
+        + 'for up to a minute and then reconnect by themselves. The API key and the WhatsApp logins stay.')) return;
+    save.disabled = true;
+    try {
+      const r = await fetch('/api/run/openwa_ssrf', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ssrf_hosts: ssrfChips.join(',')})});
+      const j = await r.json();
+      if (j.error) { alert(j.error); save.disabled = false; return; }
+      ssrfResult = {pending: true}; ssrfPaint();
+      jobWasActive = true; refreshJob(); revealConsole();
+    } catch(e) { alert('request failed'); save.disabled = false; }
+  };
+}
+
+// After a job: record how an SSRF save ended, then refreshSetup() shows it.
+async function ssrfJobDone(){
+  if (!ssrfResult || !ssrfResult.pending) return;
+  try { const j = await (await fetch('/api/job')).json(); ssrfResult = {pending: false, rc: j.rc}; }
+  catch(e) { ssrfResult = {pending: false, rc: '?'}; }
+}
+
 async function refreshSetup(){
   try{
     const r = await fetch('/api/setup-status'); if(r.status===401){location='/login';return;}
@@ -2843,7 +3167,8 @@ async function refreshSetup(){
         <input type="text" id="ow-key" readonly size="40" style="display:none;font-family:monospace">
         <button id="ow-copy" onclick="copyOpenwaKey()" style="display:none">Copy</button>
         <span id="ow-msg" style="color:var(--muted);font-size:12px"></span></div>
-        <div class="note">Use the key to sign in to the dashboard and as the <code>X-API-Key</code> header on API calls.</div>`;
+        <div class="note">Use the key to sign in to the dashboard and as the <code>X-API-Key</code> header on API calls.</div>`
+        + ssrfHtml(ow);
     }
     rows += `</div>`;
     rows += rcloneRow(s);
@@ -2910,6 +3235,7 @@ async function refreshSetup(){
           data-confirm="Deploy the repo checkout's v2 scripts and panel now? Settings are preserved. The panel restarts itself a few seconds after the job finishes — reload the page then.">Update v2 scripts &amp; panel</button>
       </div></div>`;
     const allDone = erpDone && c.backups.installed && c.update.installed;
+    const ssrfFocus = document.activeElement && document.activeElement.id === 'ssrf-input';
     $('#setup-body').innerHTML =
       (allDone ? '<p style="color:var(--ok);margin:0 0 6px">✓ All components are installed. ' +
                  'Run the server from the <a href="/">dashboard</a>.</p>' : '') + rows;
@@ -2917,6 +3243,7 @@ async function refreshSetup(){
     if ($('#rc-wire')) $('#rc-wire').onclick = wireRclone;
     if ($('#rc-all')) { $('#rc-all').onchange = syncRcloneAll; syncRcloneAll(); }
     if ($('#cron-fix')) $('#cron-fix').onclick = () => migrateCron(legacy, missing);
+    if (c.openwa.installed) ssrfMount(c.openwa, ssrfFocus);
     // A job started from the dashboard (or a second browser tab) still owns the
     // panel: re-disable the buttons the render above has just recreated.
     if (jobWasActive) document.querySelectorAll('.setup-install').forEach(b => b.disabled = true);
@@ -2974,7 +3301,7 @@ async function installComponent(btn){
 
 // An install that has finished has flipped a pill from "not installed" to
 // "installed ✓" — this page's whole job is to show that.
-onJobFinished = () => refreshSetup();
+onJobFinished = async () => { await ssrfJobDone(); refreshSetup(); };
 
 setInterval(() => $('#clock').textContent = new Date().toLocaleString(), 1000);
 refreshSetup();
