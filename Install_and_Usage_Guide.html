@@ -316,6 +316,52 @@ backups are unaffected.</div>
 <i>Folder</i> box on the upload form) so its database and files stay together — a whole folder is
 what gets restored. The console route still works and is unchanged (section 7).</div>
 
+<h3>WhatsApp API (OpenWA) and SSRF Allowed Hosts</h3>
+<p>The <b>OpenWA WhatsApp API</b> row of the Setup card installs OpenWA in Docker (port 2785) with
+one click. Once it runs, the row links to its dashboard and Swagger page, and <i>Show API key</i>
+reveals the key ERPNext uses as the <code>X-API-Key</code> header. In the multi-tenant panel all
+of this is on <b>Setup → WhatsApp API</b>.</p>
+<p>OpenWA refuses to send webhooks to private addresses (10.x, 172.16–31.x, 192.168.x, 127.x and
+so on), and the same rule applies when it fetches media by URL. ERPNext receives OpenWA's chat
+events on such an address, so that host must be on OpenWA's allow-list,
+<code>SSRF_ALLOWED_HOSTS</code>. Otherwise the webhook test in ERPNext fails with
+<i>&ldquo;not allowed&rdquo;</i>. <b>This server's LAN IP is always on the list</b>, so if ERPNext's
+<i>ERPNext URL for OpenWA</i> (SSPL WhatsApp Settings) is <code>http://&lt;server-ip&gt;:&lt;port&gt;</code>,
+nothing needs adding.</p>
+<p>For any other host, for example ERPNext on another machine, a domain that resolves to a LAN
+address, or the Docker bridge address <code>172.17.0.1</code>, use the <b>SSRF Allowed Hosts</b>
+box under the OpenWA row:</p>
+<ol>
+  <li>Type a host and press <i>Enter</i>. Each host becomes a chip; <b>×</b> removes it. Write the
+      host or IP only. OpenWA matches it exactly, so leave out <code>http://</code>, the port and
+      any path. For <code>http://172.17.0.1:8000/api/…</code> the entry is <code>172.17.0.1</code>.
+      A pasted URL is cut down to its host, with a note saying what was removed. Wildcards
+      (<code>*.example.com</code>) and ranges (<code>10.0.0.0/24</code>) are refused.
+      <code>localhost</code>, <code>127.0.0.1</code>, <code>0.0.0.0</code> and <code>::1</code>
+      are allowed but flagged as very broad.</li>
+  <li><i>Detect ERPNext host</i> lists this server's IP and the address the host has as seen from
+      inside the OpenWA container (a Docker network gateway, such as <code>172.19.0.1</code>).
+      <i>Add</i> puts one on the list.</li>
+  <li>Click <i>Save and restart OpenWA</i> and confirm. The panel changes only the
+      <code>SSRF_ALLOWED_HOSTS</code> line of <code>/opt/openwa/docker-compose.override.yml</code>,
+      after a backup copy (<code>.bak.&lt;time&gt;</code>, five kept). It then recreates the container,
+      waits for OpenWA's health check and reads the value back from the running container.</li>
+  <li>The result shows under the box: <i>Saved ✓ · Restarted ✓ · Effective value matches ✓</i>.
+      <i>Effective in the container</i> always shows the live value.</li>
+</ol>
+<p>Then press <b>Live Updates</b> on ERPNext's WhatsApp Link page. It should report
+<i>&ldquo;Live updates working&rdquo;</i>.</p>
+<div class="warn"><b>Saving restarts OpenWA.</b> OpenWA reads the list only when it starts, so the
+container is recreated (<code>docker restart</code> would keep the old value). All linked WhatsApp
+sessions drop for up to a minute and reconnect by themselves; the API key and the WhatsApp logins
+stay. Keep the list short: every host on it can also be reached by media URLs.</div>
+<div class="note">A hostname on the list must resolve in DNS when a webhook is saved in OpenWA,
+or OpenWA refuses the webhook with an error 400. Every change is written to the panel's journal
+(<code>journalctl -u sspl-admin</code>), with the old and new list, the user, address and time.
+From a terminal, the same change is
+<code>sudo SSRF_EXTRA_HOSTS=172.17.0.1 bash "Production Installation/install_openwa.sh" --ssrf-only</code>
+in the repo checkout. An empty <code>SSRF_EXTRA_HOSTS=</code> leaves only this server's IP.</div>
+
 <h3>Managing the service</h3>
 <pre>sudo systemctl status sspl-admin       # is it running?
 sudo systemctl restart sspl-admin      # restart
@@ -669,6 +715,14 @@ docker compose exec backend bench --site 192.168.225.135 doctor</pre>
 <pre>du -sh /opt/sspl-erp/image-backups /opt/backups/frappe
 ./sspl-erp-backup-manager.sh clean 2           # image snapshots
 # Data backup retention: lower RETENTION_DAYS in /opt/scripts/v2/frappe_backup.sh</pre>
+
+<h3>OpenWA webhook test says &ldquo;not allowed&rdquo;</h3>
+<p>The host in ERPNext's <i>ERPNext URL for OpenWA</i> is not on OpenWA's allow-list. Add exactly
+that host, without port or <code>http://</code>, under <b>SSRF Allowed Hosts</b> (section 4) and
+save. To check what OpenWA really has:</p>
+<pre>docker exec openwa-api printenv SSRF_ALLOWED_HOSTS     # the live list
+grep SSRF /opt/openwa/docker-compose.override.yml      # what is saved
+docker logs openwa-api --tail=50                       # refusals and DNS errors</pre>
 
 <h3>Cron jobs not running</h3>
 <pre>sudo crontab -l                                # jobs present?
