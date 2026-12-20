@@ -20,6 +20,8 @@ never disagree about where things are.
 import base64
 import fcntl
 import gzip
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -55,7 +57,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying the files is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-12-20.mt22"
+PANEL_VERSION = "2026-12-20.mt23"
 FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "migrate, uninstall app and drop; Create site with app picker; "
             "per-site backup browser and guarded per-site restore (also from "
@@ -2483,28 +2485,191 @@ def _login_failed(addr):
         _login_fails.setdefault(addr, []).append(time.monotonic())
 
 
+# ------------------------------------------------- 2FA (TOTP) for the panel login
+#
+# RFC 6238 with the standard library only: SHA-1, 30 s steps, 6 digits, which
+# every authenticator app reads. The secret lives in config.json (0600) as
+# "totp_secret" and is only saved once a code from the app has matched.
+# Lost phone: remove the key as root and restart the panel (README).
+
+TOTP_STEP = 30
+TOTP_PENDING_TTL = 5 * 60      # password accepted, waiting for the code
+TOTP_ENROL_TTL = 10 * 60       # secret shown, waiting for the first code
+_totp_lock = threading.Lock()
+_totp_last = {"counter": -1}   # a code is accepted once: no replay within its window
+_totp_enrol = {}               # token (kept in the session) -> {"secret", "ts"}
+
+
+def _totp_code(secret, counter):
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    h = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    o = h[-1] & 15
+    return f"{(struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+
+
+def _totp_match(secret, code, now=None):
+    """The time step the code belongs to (one step either side for clock
+    drift), or None."""
+    code = re.sub(r"\s", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    t = int((time.time() if now is None else now) // TOTP_STEP)
+    hit = None
+    for c in (t - 1, t, t + 1):
+        if hmac.compare_digest(_totp_code(secret, c), code):
+            hit = c
+    return hit
+
+
+def totp_enabled():
+    return bool(CONFIG.get("totp_secret"))
+
+
+def totp_check(code):
+    """A login or disable code: right, and not used before."""
+    secret = CONFIG.get("totp_secret")
+    if not secret:
+        return False
+    c = _totp_match(secret, code)
+    with _totp_lock:
+        if c is None or c <= _totp_last["counter"]:
+            return False
+        _totp_last["counter"] = c
+    return True
+
+
+def drop_config_key(key):
+    """Remove one key from config.json, the same way save_config_key writes."""
+    CONFIG.pop(key, None)
+    mode = os.stat(CONFIG_FILE).st_mode & 0o7777
+    tmp = CONFIG_FILE + ".panel-tmp"
+    with open(tmp, "w") as f:
+        json.dump(CONFIG, f, indent=2)
+    os.chmod(tmp, mode)
+    os.replace(tmp, CONFIG_FILE)
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    error = None
-    if request.method == "POST":
-        addr = client_addr()
-        wait = _login_blocked(addr)
-        if wait:
-            print(f"Login refused for {addr}: too many failed logins in the last "
-                  f"{LOGIN_FAIL_WINDOW // 60} minutes", flush=True)
-            return render_template("login.html", version=PANEL_VERSION,
-                                   error=f"Too many failed logins. Try again in {wait // 60 + 1} minutes."), 429
-        user = request.form.get("username", "")
-        pw = request.form.get("password", "")
-        if user == CONFIG["username"] and check_password_hash(CONFIG["password_hash"], pw):
+    error, step = None, "password"
+    pending = session.get("pending_2fa")
+    if pending and time.time() - pending.get("ts", 0) > TOTP_PENDING_TTL:
+        session.pop("pending_2fa", None)
+        pending, error = None, "The sign-in took too long. Enter the password again."
+    if request.method == "GET":
+        if pending and request.args.get("restart"):
+            session.pop("pending_2fa", None)
+            pending = None
+        if pending:
+            step = "code"
+        return render_template("login.html", error=error, step=step, version=PANEL_VERSION)
+
+    addr = client_addr()
+    wait = _login_blocked(addr)
+    if wait:
+        print(f"Login refused for {addr}: too many failed logins in the last "
+              f"{LOGIN_FAIL_WINDOW // 60} minutes", flush=True)
+        return render_template("login.html", step="code" if pending else "password", version=PANEL_VERSION,
+                               error=f"Too many failed logins. Try again in {wait // 60 + 1} minutes."), 429
+
+    if error and "code" in request.form:      # the code step expired
+        return render_template("login.html", step="password", error=error, version=PANEL_VERSION)
+
+    if pending and "code" in request.form:
+        # Step 2: the authenticator code. Wrong codes count like wrong
+        # passwords, or the million codes could be tried in parallel.
+        if totp_check(request.form.get("code", "")):
             session.clear()
-            session["user"] = user
+            session["user"] = pending["user"]
             return redirect(url_for("index"))
         _login_failed(addr)
-        print(f"Failed login for {user[:64]!r} from {addr}", flush=True)
+        print(f"Wrong 2FA code for {pending['user'][:64]!r} from {addr}", flush=True)
         time.sleep(1)
-        error = "Invalid username or password"
-    return render_template("login.html", error=error, version=PANEL_VERSION)
+        return render_template("login.html", step="code", version=PANEL_VERSION,
+                               error="That code is not right, or was already used. Wait for the next one.")
+
+    user = request.form.get("username", "")
+    pw = request.form.get("password", "")
+    if user == CONFIG["username"] and check_password_hash(CONFIG["password_hash"], pw):
+        session.clear()
+        if totp_enabled():
+            # Not logged in yet: login_required looks only at "user".
+            session["pending_2fa"] = {"user": user, "ts": time.time()}
+            return redirect(url_for("login"))
+        session["user"] = user
+        return redirect(url_for("index"))
+    _login_failed(addr)
+    print(f"Failed login for {user[:64]!r} from {addr}", flush=True)
+    time.sleep(1)
+    return render_template("login.html", step="password", version=PANEL_VERSION,
+                           error="Invalid username or password")
+
+
+@app.route("/api/2fa")
+@login_required
+def api_2fa():
+    return jsonify({"enabled": totp_enabled()})
+
+
+@app.route("/api/2fa/start", methods=["POST"])
+@login_required
+def api_2fa_start():
+    """A new secret to scan. Saved only when /api/2fa/enable gets a code."""
+    data = request.get_json(silent=True) or {}
+    if totp_enabled():
+        return jsonify({"error": "2FA is already on — turn it off first"}), 409
+    if not _check_admin(data):
+        return jsonify({"error": "admin password is incorrect"}), 403
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    token = secrets.token_urlsafe(24)
+    now = time.time()
+    with _totp_lock:
+        for k in [k for k, v in _totp_enrol.items() if now - v["ts"] > TOTP_ENROL_TTL]:
+            del _totp_enrol[k]
+        _totp_enrol[token] = {"secret": secret, "ts": now}
+    session["totp_enrol"] = token
+    # The server's address in the label: one app can hold several servers.
+    where = server_ip() or os.uname().nodename
+    label = urllib.parse.quote(f"SSPL ERP Admin ({where}):{CONFIG['username']}", safe="")
+    uri = (f"otpauth://totp/{label}?secret={secret}"
+           f"&issuer={urllib.parse.quote('SSPL ERP Admin')}&algorithm=SHA1&digits=6&period={TOTP_STEP}")
+    return jsonify({"secret": secret, "uri": uri, "account": f"SSPL ERP Admin ({where})"})
+
+
+@app.route("/api/2fa/enable", methods=["POST"])
+@login_required
+def api_2fa_enable():
+    data = request.get_json(silent=True) or {}
+    token = session.get("totp_enrol")
+    with _totp_lock:
+        pend = _totp_enrol.get(token) if token else None
+    if not pend or time.time() - pend["ts"] > TOTP_ENROL_TTL:
+        return jsonify({"error": "the setup has expired — start again"}), 400
+    c = _totp_match(pend["secret"], data.get("code"))
+    if c is None:
+        return jsonify({"error": "that code does not match — check the phone's clock and try the next code"}), 400
+    with _totp_lock:
+        _totp_enrol.pop(token, None)
+        _totp_last["counter"] = c
+    session.pop("totp_enrol", None)
+    save_config_key("totp_secret", pend["secret"])
+    print(f"Panel 2FA turned on by {session['user']} from {client_addr()}", flush=True)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/2fa/disable", methods=["POST"])
+@login_required
+def api_2fa_disable():
+    data = request.get_json(silent=True) or {}
+    if not totp_enabled():
+        return jsonify({"ok": True})
+    if not _check_admin(data):
+        return jsonify({"error": "admin password is incorrect"}), 403
+    if not totp_check(data.get("code")):
+        return jsonify({"error": "that code is not right, or was already used"}), 403
+    drop_config_key("totp_secret")
+    print(f"Panel 2FA turned off by {session['user']} from {client_addr()}", flush=True)
+    return jsonify({"ok": True})
 
 
 @app.route("/logout", methods=["POST"])
@@ -3151,7 +3316,14 @@ def api_run(name):
         extra_args = ["--site", site, app_name]
         label = f"Uninstall {app_name} from {site}"
 
+    elif name == "update":
+        # Every site goes offline and migrates: same gate as restore and drop.
+        if not _check_admin(data):
+            return jsonify({"error": "admin password is incorrect"}), 403
+
     elif name == "rollback":
+        if not _check_admin(data):
+            return jsonify({"error": "admin password is incorrect"}), 403
         snap = data.get("snapshot", "")
         if snap:
             if not SNAPSHOT_RE.match(snap):

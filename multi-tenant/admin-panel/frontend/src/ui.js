@@ -16,12 +16,13 @@ export function dismiss(id) {
 
 // ---- confirmation. First paragraph = title, the rest = body.
 // Resolves to false, or true (the typed text when `input` is given).
-export const dialog = reactive({ open: false, title: '', body: '', action: '', danger: false, input: null, value: '', done: null })
-export function ask(text, { action = 'Continue', danger = false, input = null } = {}) {
+export const dialog = reactive({ open: false, title: '', body: '', action: '', danger: false, input: null, password: false, value: '', done: null })
+// input: a label adds a field and resolves { value }; password: it is a password field.
+export function ask(text, { action = 'Continue', danger = false, input = null, password = false } = {}) {
   const [title, ...rest] = text.split('\n\n')
   dialog.done?.(false)
   return new Promise(resolve => {
-    Object.assign(dialog, { open: true, title, body: rest.join('\n\n'), action, danger, input, value: '', done: resolve })
+    Object.assign(dialog, { open: true, title, body: rest.join('\n\n'), action, danger, input, password, value: '', done: resolve })
   })
 }
 export function closeDialog(ok) {

@@ -13,7 +13,7 @@ watch(() => [dialog.open, dialog.done], async () => {
     <form v-if="dialog.open" method="dialog" @submit.prevent="closeDialog(true)">
       <h2 id="dlg-title">{{ dialog.title }}</h2>
       <p v-if="dialog.body" class="pre">{{ dialog.body }}</p>
-      <label v-if="dialog.input" class="field"><span>{{ dialog.input }}</span><input v-model="dialog.value" autofocus></label>
+      <label v-if="dialog.input" class="field"><span>{{ dialog.input }}</span><input v-model="dialog.value" :type="dialog.password ? 'password' : 'text'" :autocomplete="dialog.password ? 'current-password' : 'off'" autofocus></label>
       <div class="dialog-actions">
         <button type="button" class="btn" :autofocus="!dialog.input" @click="closeDialog(false)">Cancel</button>
         <button class="btn" :class="dialog.danger ? 'danger-solid' : 'primary'" data-ok>{{ dialog.action }}</button>

@@ -52,7 +52,12 @@ export async function startAction(name, body = {}) {
 export async function runAction(name, body = {}, confirmText = '', opts = {}) {
   if (job.active) return false
   toasts.splice(0)
-  if (confirmText && !await ask(confirmText, opts)) return false
+  // opts.adminPassword: the server wants the panel admin password re-entered.
+  if (opts.adminPassword) {
+    const r = await ask(confirmText, { ...opts, input: 'Panel admin password', password: true })
+    if (!r) return false
+    body = { ...body, admin_password: r.value }
+  } else if (confirmText && !await ask(confirmText, opts)) return false
   const error = await startAction(name, body)
   if (error) toast(error, 'error')
   return !error

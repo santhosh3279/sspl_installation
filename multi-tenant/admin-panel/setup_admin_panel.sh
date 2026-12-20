@@ -13,6 +13,12 @@
 # single-site panel if one is installed (same path and service name): a
 # server runs one or the other.
 #
+# Lost the phone with the panel's 2FA codes? Turn 2FA off (as a sudo user):
+#
+#   ./setup_admin_panel.sh --reset-2fa
+#
+# A normal re-run (to change the password) keeps 2FA as it is.
+#
 # Answers can come from the environment (SSPL_ADMIN_USER, SSPL_ADMIN_PW,
 # SSPL_PANEL_PORT, SSPL_SERVER_IP) for a non-interactive install.
 set -e
@@ -27,6 +33,28 @@ cd "$HERE"
 if [ ! -f app.py ] || [ ! -f sspl-admin.service ] || [ ! -d templates ] || [ ! -d static/app ]; then
     echo "ERROR: app.py / templates / static/app / sspl-admin.service not found in $HERE"
     exit 1
+fi
+
+if [ "${1:-}" = "--reset-2fa" ]; then
+    sudo test -f "$INSTALL_DIR/config.json" || { echo "ERROR: no panel in $INSTALL_DIR"; exit 1; }
+    # Same file mode as before (0600: it holds the password hash).
+    sudo python3 - "$INSTALL_DIR/config.json" <<'EOF'
+import json, os, sys
+p = sys.argv[1]
+c = json.load(open(p))
+had = c.pop("totp_secret", None)
+tmp = p + ".reset-tmp"
+with open(tmp, "w") as f:
+    json.dump(c, f, indent=2)
+os.chmod(tmp, os.stat(p).st_mode & 0o7777)
+os.replace(tmp, p)
+print("2FA turned off." if had else "2FA was not on.")
+EOF
+    sudo systemctl restart sspl-admin
+    echo "Sign in with the password only, then set 2FA up again under Setup > Tools."
+    exit 0
+elif [ -n "${1:-}" ]; then
+    echo "Usage: $0 [--reset-2fa]"; exit 2
 fi
 
 echo "=== SSPL ERP Admin Panel Setup (multi-tenant) ==="
@@ -119,6 +147,23 @@ print(json.dumps({
     "tools_dir": "/opt/sspl-erp/tools",
 }, indent=2))
 EOF
+# Keep the panel's 2FA: re-running this to change the password must not turn
+# it off without a word (--reset-2fa does that).
+if sudo test -f "$INSTALL_DIR/config.json"; then
+    sudo python3 - "$INSTALL_DIR/config.json" "$INSTALL_DIR/config.json.new" <<'EOF'
+import json, sys
+try:
+    old = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(0)
+if old.get("totp_secret"):
+    new = json.load(open(sys.argv[2]))
+    new["totp_secret"] = old["totp_secret"]
+    with open(sys.argv[2], "w") as f:
+        json.dump(new, f, indent=2)
+    print("Panel 2FA kept (turn it off: ./setup_admin_panel.sh --reset-2fa).")
+EOF
+fi
 sudo chown root:root "$INSTALL_DIR/config.json.new"
 sudo chmod 600 "$INSTALL_DIR/config.json.new"
 sudo mv -f "$INSTALL_DIR/config.json.new" "$INSTALL_DIR/config.json"

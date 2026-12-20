@@ -4,8 +4,8 @@ import { enc, me, resource, setup, usePoll } from '../data.js'
 import { job, runAction } from '../useJob.js'
 const b = resource('/api/backups'), snap = ref('')
 usePoll(b.load, 60000); usePoll(setup.load, 30000)
-const update = () => runAction('update', {}, 'Update ERPNext for EVERY site now?\n\n1. full backup of every site (the update stops if one fails)\n2. image snapshot for rollback\n3. new images downloaded with every site up\n4. all sites offline for a few minutes while each one is migrated\n\nA site whose migration fails is left in maintenance mode; the others come back.', { action: 'Update all sites' })
-const rollback = () => runAction('rollback', snap.value ? { snapshot: snap.value } : {}, 'Roll back the Docker images for EVERY site to the selected snapshot?\n\nAll sites restart.\n\nImages only: a site the update already migrated then runs old code on a new schema. Restore it from the backup the update took.', { action: 'Roll back', danger: true })
+const update = () => runAction('update', {}, 'Update ERPNext for EVERY site now?\n\n1. full backup of every site (the update stops if one fails)\n2. image snapshot for rollback\n3. new images downloaded with every site up\n4. all sites offline for a few minutes while each one is migrated\n\nA site whose migration fails is left in maintenance mode; the others come back.', { action: 'Update all sites', adminPassword: true })
+const rollback = () => runAction('rollback', snap.value ? { snapshot: snap.value } : {}, 'Roll back the Docker images for EVERY site to the selected snapshot?\n\nAll sites restart.\n\nImages only: a site the update already migrated then runs old code on a new schema. Restore it from the backup the update took.', { action: 'Roll back', danger: true, adminPassword: true })
 const panel = () => runAction('update_panel', {}, 'Pull the latest code, refresh the multi-tenant tools and update this panel now?\n\nSettings, cron and site data are not touched. The panel restarts itself a few seconds after the job finishes. Reload the page then.', { action: 'Update panel and tools' })
 </script>
 <template>

@@ -65,7 +65,8 @@ Apps… (uninstall) and Drop; all-site backup, verify, migrate, **Update all
 sites**, image download and rollback; a per-site backup browser with Restore
 (into the same site, another site with `--allow-other-site`, or from an upload
 folder); uploads; and license files per site. Restore and Drop ask for the
-site name and the panel password, then run the tool with `--yes`.
+site name and the panel password, then run the tool with `--yes`. **Update all
+sites** and **Roll back** ask for the panel password too.
 **Update panel & tools** (top bar, **Tools** menu) runs `admin-panel/update_panel.sh`: `git
 pull`, `install-tools.sh` (cron and `sspl-mt.conf` untouched), redeploy the
 panel.
@@ -250,7 +251,35 @@ for a few seconds while the frontend moves.
 set|cert|remove`). The host nginx serves it over HTTPS only, self-signed until
 **Get Let's Encrypt certificate** (public domain, port 80 open). The panel's
 `https://<server-ip>:8090` address stays. The panel keeps its own login; Authelia
-does not cover it, so use a strong admin password on a public name.
+does not cover it, so use a strong admin password on a public name and turn on
+the panel's own 2FA (below).
+
+### Panel sign-in 2FA
+
+**Setup > Tools → Panel sign-in 2FA → Set up 2FA**: re-enter the panel
+password, scan the QR code (or type the key) into an authenticator app, and
+enter the code it shows. From then on sign-in asks for the password, then the
+6-digit code, on the panel domain and on the IP:port address alike.
+
+- Codes are standard TOTP (30 s, 6 digits). The server's clock must be right:
+  `timedatectl` should say `System clock synchronized: yes`.
+- A code works once. Wrong codes count like wrong passwords: 10 failures from
+  one address lock it out for 15 minutes.
+- **Turn off 2FA** needs the panel password and a current code.
+- The secret is `totp_secret` in `/opt/sspl-admin/config.json` (0600).
+  Re-running `setup_admin_panel.sh` (to change the password) keeps it.
+- **Lost the phone:** on the server, as a sudo user:
+
+  ```bash
+  cd sspl_installation/multi-tenant/admin-panel && ./setup_admin_panel.sh --reset-2fa
+  ```
+
+  That removes the secret and restarts the panel; sign in with the password
+  and set 2FA up again.
+
+The panel also refuses state-changing requests sent from another page (the
+tenants share its IP and often its parent domain), and after 10 failed logins
+from one address it locks that address out for 15 minutes.
 
 ## Authelia login (2FA) per site
 
@@ -477,6 +506,9 @@ On a server installed before this page existed, update panel and tools, then run
 polling are left out of "Pages and API calls" and of the response time.
 
 ## Update (all tenants)
+
+In the panel, **Updates → Update all sites** and **Roll back** ask for the panel
+password before they start.
 
 ```bash
 sudo $T/update/download-images.sh   # optional, ahead of time; sites stay up

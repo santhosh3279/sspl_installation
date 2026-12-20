@@ -9,11 +9,19 @@
 <body class="login">
   <form method="post">
     <h1>SSPL ERP Admin</h1>
+    {% if step == "code" %}
+    <p>Enter the 6-digit code from your authenticator app.</p>
+    <label class="field"><span>Code</span><input name="code" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autofocus required autocomplete="one-time-code"></label>
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <button class="btn primary" type="submit">Verify</button>
+    <p><a href="{{ url_for('login') }}?restart=1">Start again</a></p>
+    {% else %}
     <p>Sign in to manage this server and its sites.</p>
     <label class="field"><span>Username</span><input name="username" autofocus required autocomplete="username"></label>
     <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="current-password"></label>
     {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <button class="btn primary" type="submit">Sign in</button>
+    {% endif %}
   </form>
 </body>
 </html>
