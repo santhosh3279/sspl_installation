@@ -31,7 +31,7 @@ dump_site() {
     mkdir -p "$dir" || return 1
     file="$dir/${ts}_${DB_NAME}.sql.gz"
 
-    if ! dc exec -T -e MYSQL_PWD="$DB_PASS" db \
+    if ! MYSQL_PWD="$DB_PASS" dc exec -T -e MYSQL_PWD db \
             mariadb-dump -u "$DB_NAME" "$DB_NAME" --single-transaction --quick \
             | gzip > "$file"; then
         echo "ERROR: dump failed for $site"; rm -f "$file"; return 1

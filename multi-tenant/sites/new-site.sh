@@ -93,9 +93,19 @@ APP_ARGS=()
 for a in "${ORDERED[@]}"; do APP_ARGS+=(--install-app "$a"); done
 
 echo "→ Creating $SITE (5-10 minutes — do not interrupt)..."
-dc exec -T backend bench new-site "$SITE" \
-    --mariadb-root-password "$ROOT_PW" \
-    --admin-password "$ADMIN_PASSWORD" \
+# Frappe skips a prompt whose answer is already in common_site_config.json.
+# Then the lines below would shift and the root password would become the
+# Administrator password, so refuse. Key names only; no value is printed.
+if ! dc exec -T backend python3 -c 'import json, sys
+c = json.load(open("sites/common_site_config.json"))
+sys.exit(1 if any(k in c for k in ("root_password", "mariadb_root_password", "admin_password")) else 0)'; then
+    err "sites/common_site_config.json sets root_password, mariadb_root_password or admin_password — remove it (bench config remove-common-config <key>) and run this again"
+fi
+
+# Both passwords go in on stdin, in the order Frappe asks for them when the
+# flags are left out (root first, then Administrator), never as arguments:
+# arguments show in 'ps' on the host. printf is a builtin, so not even here.
+printf '%s\n%s\n' "$ROOT_PW" "$ADMIN_PASSWORD" | dc exec -T backend bench new-site "$SITE" \
     "${APP_ARGS[@]}"
 ok "Site created"
 

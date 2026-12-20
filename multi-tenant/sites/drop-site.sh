@@ -35,7 +35,8 @@ echo "→ Full backup of $SITE first..."
 
 ROOT_PW=$(db_root_password)
 echo "→ Dropping $SITE..."
-dc exec -T backend bench drop-site "$SITE" --root-password "$ROOT_PW" --no-backup --force
+# The root password on stdin, not as an argument ('ps' shows arguments).
+printf '%s\n' "$ROOT_PW" | dc exec -T backend bench drop-site "$SITE" --no-backup --force
 ok "$SITE dropped (folder moved to sites/archived_sites/)"
 
 rm -f "$(skip_apps_file "$SITE")"

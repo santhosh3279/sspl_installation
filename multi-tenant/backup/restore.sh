@@ -149,7 +149,13 @@ done
 if [ "$OTHER" = yes ]; then
     KEY=$(grep -oP '"encryption_key":\s*"\K[^"]+' "$SRC/site_config.json" || true)
     if [ -n "$KEY" ]; then
-        dc exec -T backend bench --site "$SITE" set-config encryption_key "$KEY" >/dev/null
+        # On stdin, not as an argument ('ps' shows arguments).
+        printf '%s\n' "$KEY" | dc exec -T -w /home/frappe/frappe-bench/sites backend /home/frappe/frappe-bench/env/bin/python -c '
+import sys, frappe
+from frappe.installer import update_site_config
+frappe.init(site=sys.argv[1], sites_path=".")
+update_site_config("encryption_key", sys.stdin.readline().strip())
+' "$SITE" >/dev/null
         echo "→ Encryption key taken over from the backup's site"
     else
         warn "The backup's site_config.json has no encryption_key — encrypted fields may be unreadable"
@@ -157,8 +163,9 @@ if [ "$OTHER" = yes ]; then
 fi
 
 echo "→ Restoring $SITE..."
-dc exec -T backend bench --site "$SITE" restore \
-    --db-root-password "$ROOT_PW" \
+# The root password goes in on stdin (Frappe asks for it when the flag is left
+# out), never as an argument: arguments show in 'ps' on the host.
+printf '%s\n' "$ROOT_PW" | dc exec -T backend bench --site "$SITE" restore \
     --with-public-files "$CTMP/$(basename "$FILES_BACKUP")" \
     --with-private-files "$CTMP/$(basename "$PRIVATE_BACKUP")" \
     "$CTMP/$(basename "$DB_BACKUP")"

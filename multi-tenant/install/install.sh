@@ -58,8 +58,10 @@ read -rp "Proceed? [Y/n]: " GO
 
 echo ""
 echo "══ 1/3 Docker stack ══"
-sudo env SSPL_CONF="$SSPL_CONF" SSPL_TOOLS_DIR="$TOOLS_DEST" HTTP_PORT="$HTTP_PORT" \
-    DB_PASSWORD="$DB_PASSWORD" bash "$HERE/install-stack.sh"
+# Passwords go to the root side on stdin, never as 'sudo env NAME=value'
+# (arguments show in 'ps'). sudo itself asks on the terminal, not on stdin.
+printf '%s\n' "$DB_PASSWORD" | sudo env SSPL_CONF="$SSPL_CONF" SSPL_TOOLS_DIR="$TOOLS_DEST" HTTP_PORT="$HTTP_PORT" \
+    bash -c 'IFS= read -r DB_PASSWORD; export DB_PASSWORD; exec bash "$1" </dev/null' _ "$HERE/install-stack.sh"
 sudo systemctl enable docker >/dev/null 2>&1 || true
 
 echo ""
@@ -69,8 +71,10 @@ sudo env SSPL_CONF="$SSPL_CONF" SSPL_TOOLS_DIR="$TOOLS_DEST" bash "$HERE/install
 echo ""
 echo "══ 3/3 First tenant ══"
 if [ -n "$FIRST_SITE" ]; then
-    sudo env SSPL_CONF="$SSPL_CONF" ADMIN_PASSWORD="$ADMIN_PASSWORD" \
-        "$TOOLS_DEST/sites/new-site.sh" "$FIRST_SITE" --yes
+    # On stdin, like DB_PASSWORD above.
+    printf '%s\n' "$ADMIN_PASSWORD" | sudo env SSPL_CONF="$SSPL_CONF" \
+        bash -c 'IFS= read -r ADMIN_PASSWORD; export ADMIN_PASSWORD; exec "$1" "$2" --yes </dev/null' _ \
+        "$TOOLS_DEST/sites/new-site.sh" "$FIRST_SITE"
 else
     echo "Skipped. Later: sudo $TOOLS_DEST/sites/new-site.sh <host>"
 fi

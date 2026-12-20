@@ -203,7 +203,9 @@ wait_for_services() {
     local root_pw waited=0
     root_pw=$(db_root_password)
     echo "→ Waiting for database to be ready..."
-    until dc exec -T -e MYSQL_PWD="$root_pw" db mariadb-admin -uroot ping --silent >/dev/null 2>&1; do
+    # -e MYSQL_PWD with no value: compose takes it from its own environment, so
+    # the password is never in an argument list ('ps' shows those).
+    until MYSQL_PWD="$root_pw" dc exec -T -e MYSQL_PWD db mariadb-admin -uroot ping --silent >/dev/null 2>&1; do
         waited=$((waited + 5))
         if [ "$waited" -ge "$SERVICE_WAIT_TIMEOUT" ]; then
             echo "   ❌ Database not ready after ${SERVICE_WAIT_TIMEOUT}s"; return 1
@@ -239,11 +241,13 @@ fix_db_grants() {
         warn "$site: could not read DB credentials, skipping grant fix"; return 0
     fi
     root_pw=$(db_root_password)
-    if dc exec -T -e MYSQL_PWD="$root_pw" db mariadb -uroot -e "
-        DROP USER IF EXISTS '${DB_NAME}'@'%';
-        CREATE USER '${DB_NAME}'@'%' IDENTIFIED BY '${DB_PASS}';
-        GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_NAME}'@'%';
-        FLUSH PRIVILEGES;" >/dev/null 2>&1; then
+    # The SQL (it holds the site's DB password) on stdin and the root password
+    # in the environment: neither in an argument list.
+    if printf "%s\n" "DROP USER IF EXISTS '${DB_NAME}'@'%';" \
+            "CREATE USER '${DB_NAME}'@'%' IDENTIFIED BY '${DB_PASS}';" \
+            "GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_NAME}'@'%';" \
+            "FLUSH PRIVILEGES;" \
+            | MYSQL_PWD="$root_pw" dc exec -T -e MYSQL_PWD db mariadb -uroot >/dev/null 2>&1; then
         ok "$site: database grants fixed"
     else
         warn "$site: grant fix failed (may already be correct)"
