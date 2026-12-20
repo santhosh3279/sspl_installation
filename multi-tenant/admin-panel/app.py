@@ -57,7 +57,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying the files is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-12-20.mt24"
+PANEL_VERSION = "2026-12-20.mt25"
 FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "migrate, uninstall app and drop; Create site with app picker; "
             "per-site backup browser and guarded per-site restore (also from "
@@ -1270,7 +1270,11 @@ def openwa_status():
         st["port"] = int(ports[0])
     st["ssrf_allowed"] = _openwa_live_ssrf()
     st["ssrf_extra"] = openwa_ssrf_extra()
-    st["ssrf_managed"] = _openwa_dir_matches()
+    workdir = _openwa_workdir()
+    st["ssrf_managed"] = _openwa_dir_matches(workdir)
+    # Where it really runs from and where the panel looks: the notice names both.
+    st["ssrf_dir"] = workdir or ""
+    st["ssrf_panel_dir"] = OPENWA_DIR
     # What install_openwa.sh writes: this server's IP, then the extras.
     st["ssrf_server_ip"] = server_ip()
     expected, _ = clean_ssrf_hosts(",".join([server_ip()] + st["ssrf_extra"]))
@@ -1314,16 +1318,24 @@ def _openwa_live_ssrf():
     return []
 
 
-def _openwa_dir_matches():
-    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+def _openwa_workdir():
+    """The folder openwa-api was started from (compose label): "" if unknown,
+    None if docker cannot be asked."""
     try:
         out = subprocess.run(
             ["docker", "inspect", OPENWA_CONTAINER, "--format",
              '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'],
             capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _openwa_dir_matches(d=None):
+    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+    d = _openwa_workdir() if d is None else d
+    if d is None:
         return False
-    d = out.stdout.strip()
     return not d or os.path.realpath(d) == os.path.realpath(OPENWA_DIR)
 
 

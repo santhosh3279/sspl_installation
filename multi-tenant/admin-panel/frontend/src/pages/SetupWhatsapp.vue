@@ -94,8 +94,8 @@ async function saveHosts() {
           <p class="hint">Hosts or IPs OpenWA may send webhooks to or fetch media from even though they are private addresses. Exact match only: no port, no http://, no CIDR. Example: 172.17.0.1</p>
           <p class="hint">This server's IP ({{ c.openwa.ssrf_server_ip }}) is always on the list, for ERPNext. The list also applies to media fetched by URL, so keep it short.</p>
           <dl class="facts"><div><dt>Effective in the container</dt><dd><code>SSRF_ALLOWED_HOSTS={{ (c.openwa.ssrf_allowed || []).join(',') }}</code>
-            <Badge v-if="c.openwa.running" :kind="matches(c.openwa) ? 'ok' : 'warn'">{{ matches(c.openwa) ? 'matches the saved list' : 'differs from the saved list' }}</Badge></dd></div></dl>
-          <p v-if="!c.openwa.ssrf_managed" class="notice">OpenWA was installed from another folder, so the panel cannot change its hosts.</p>
+            <Badge v-if="c.openwa.running && c.openwa.ssrf_managed" :kind="matches(c.openwa) ? 'ok' : 'warn'">{{ matches(c.openwa) ? 'matches the saved list' : 'differs from the saved list' }}</Badge></dd></div></dl>
+          <p v-if="!c.openwa.ssrf_managed" class="notice">OpenWA runs from <code>{{ c.openwa.ssrf_dir || 'another folder' }}</code>, not <code>{{ c.openwa.ssrf_panel_dir }}</code>, so the panel cannot change its hosts. To manage it here, add <code>"openwa_dir": "{{ c.openwa.ssrf_dir || 'FOLDER' }}"</code> to <code>/opt/sspl-admin/config.json</code> and run <code>sudo systemctl restart sspl-admin</code>.</p>
           <template v-else>
             <div class="field"><span>Extra hosts</span>
               <div class="chips" @click="$refs.chipInput.focus()">
