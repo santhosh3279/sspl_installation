@@ -187,6 +187,8 @@ def answer(cmd):
                 return "PATH=/usr/bin\nSSRF_ALLOWED_HOSTS=192.0.2.10,erp2.example.test\n"
             if "working_dir" in fmt:
                 return f"{STATE / 'openwa'}\n"
+            if "Gateway" in fmt:
+                return "openwa_default 172.18.0.1\nbridge 172.17.0.1\n"
             return "true 2785\n"
         mounted = (ERP / "frappe_docker" / "overrides" / "compose.sspl-db.yaml").is_file()
         return json.dumps([{"Mounts": [{"Destination": "/etc/mysql/conf.d"}] if mounted else [],

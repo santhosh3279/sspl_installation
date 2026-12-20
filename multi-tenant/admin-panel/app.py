@@ -57,7 +57,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying the files is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-12-20.mt23"
+PANEL_VERSION = "2026-12-20.mt24"
 FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "migrate, uninstall app and drop; Create site with app picker; "
             "per-site backup browser and guarded per-site restore (also from "
@@ -78,7 +78,8 @@ FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "Tools dropdown in the dashboard top bar, "
             "admin panel domain with Let's Encrypt (Tools page), "
             "Site traffic page (requests, addresses, data, errors per site), "
-            "WireGuard page: tunnel to the CUPS print servers (install, settings, add, remove, test, setup script, SSH terminal; built with Vue)")
+            "WireGuard page: tunnel to the CUPS print servers (install, settings, add, remove, test, setup script, SSH terminal; built with Vue), "
+            "OpenWA SSRF allowed hosts editor (chips, checks, Detect ERPNext host, verified restart)")
 
 CONFIG_FILE = os.environ.get("SSPL_ADMIN_CONFIG", "/opt/sspl-admin/config.json")
 with open(CONFIG_FILE) as f:
@@ -679,7 +680,7 @@ OPENWA_SSRF_MAX = 20
 # A hostname (OpenWA also takes single-label and underscore names); IPs are
 # checked with ipaddress. No scheme, port, path or wildcard: OpenWA never
 # matches such an entry.
-SSRF_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,62})(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,62}))*\.?$")
+SSRF_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?)*\.?$")
 
 # The cron block install-tools.sh --cron writes into root's crontab.
 CRON_BEGIN = "# >>> SSPL multi-tenant backups >>>"
@@ -1270,7 +1271,32 @@ def openwa_status():
     st["ssrf_allowed"] = _openwa_live_ssrf()
     st["ssrf_extra"] = openwa_ssrf_extra()
     st["ssrf_managed"] = _openwa_dir_matches()
+    # What install_openwa.sh writes: this server's IP, then the extras.
+    st["ssrf_server_ip"] = server_ip()
+    expected, _ = clean_ssrf_hosts(",".join([server_ip()] + st["ssrf_extra"]))
+    st["ssrf_expected"] = expected or []
     return st
+
+
+def openwa_gateways():
+    """Bridge gateways the openwa-api container sees: from inside it, the host
+    (and ERPNext published on the host) answers on these addresses."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", OPENWA_CONTAINER, "--format",
+             "{{range $n, $c := .NetworkSettings.Networks}}{{$n}} {{$c.Gateway}}{{println}}{{end}}"],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                found.append((parts[0], ipaddress.ip_address(parts[1]).compressed))
+            except ValueError:
+                pass
+    return found
 
 
 def _openwa_live_ssrf():
@@ -1323,6 +1349,14 @@ def clean_ssrf_hosts(text):
         except ValueError:
             if re.fullmatch(r"[\d.]+", h):
                 return None, f"'{h}': write the IP address in full, e.g. 127.0.0.1"
+            if "*" in h:
+                return None, f"'{h}': no wildcards — OpenWA matches each host exactly"
+            if "://" in h:
+                return None, f"'{h}': leave out http:// — the host or IP only"
+            if "/" in h:
+                return None, f"'{h}': no CIDR ranges or paths — list each address on its own"
+            if re.fullmatch(r"[^:]+:\d+", h):
+                return None, f"'{h}': leave out the port — OpenWA matches the host only"
             if not SSRF_HOST_RE.match(h):
                 return None, (f"'{h}' is not a hostname or IP address — leave out "
                               "http://, the port, any path and wildcards")
@@ -2770,6 +2804,19 @@ def api_openwa_key():
     return resp, (500 if err else 200)
 
 
+@app.route("/api/openwa/ssrf-detect")
+@login_required
+def api_openwa_ssrf_detect():
+    """Hosts the ERPNext webhook URL can use, for the Detect ERPNext host button."""
+    ip = server_ip()
+    out = [{"host": ip, "label": "this server's LAN IP (always allowed)", "always": True}]
+    for net, gw in openwa_gateways():
+        if gw != ip and all(c["host"] != gw for c in out):
+            out.append({"host": gw, "label": f"host as seen from OpenWA (docker network {net})",
+                        "always": False})
+    return jsonify({"candidates": out})
+
+
 @app.route("/api/cron")
 @login_required
 def api_cron():
@@ -3381,10 +3428,17 @@ def api_run(name):
         if err:
             return jsonify({"error": err}), 400
         extra_env, extra_args = env, args
+        if name == "openwa_ssrf":
+            new, _ = clean_ssrf_hosts(f"{server_ip()},{env.get('SSRF_EXTRA_HOSTS', '')}")
+            audit = (f"OpenWA SSRF_ALLOWED_HOSTS change requested by {session['user']} from {client_addr()} "
+                     f"at {datetime.now().isoformat(timespec='seconds')}: "
+                     f"{','.join(_openwa_live_ssrf()) or '<empty>'} -> {','.join(new or [])}")
 
     job, err = start_job(name, extra_env, extra_args, label)
     if err:
         return jsonify({"error": err}), 409
+    if name == "openwa_ssrf":
+        print(audit, flush=True)     # the journal is the panel's audit log; the job log has the outcome
     return jsonify({"ok": True, "label": job["label"]})
 
 
