@@ -54,7 +54,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying the files is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-11-25.mt20"
+PANEL_VERSION = "2026-12-20.mt21"
 FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "migrate, uninstall app and drop; Create site with app picker; "
             "per-site backup browser and guarded per-site restore (also from "
@@ -643,6 +643,8 @@ INSTALL_ACTIONS = {
     # OpenWA WhatsApp API gateway in Docker. Its admin API key never goes
     # through the job log: /api/openwa/key reads it from the container.
     "install_openwa":  {"label": "Install OpenWA",                "cmd": ["bash", OPENWA_SETUP_SCRIPT or ""]},
+    # Same script, --ssrf-only: rewrite SSRF_ALLOWED_HOSTS and recreate the container.
+    "openwa_ssrf":     {"label": "Update OpenWA webhook hosts",   "cmd": ["bash", OPENWA_SETUP_SCRIPT or ""]},
     # git pull the checkout, refresh the tools, deploy this panel.
     "update_panel":    {"label": "Update panel & tools",          "cmd": ["bash", UPDATE_PANEL_SCRIPT or ""]},
 }
@@ -668,6 +670,13 @@ RESERVED_PORTS = {22, 443, 2785, 8090, int(MT_DEFAULTS["FRONTEND_PORT"])}
 OPENWA_DIR = CONFIG.get("openwa_dir", "/opt/openwa")
 OPENWA_PORT = int(CONFIG.get("openwa_port", 2785))
 OPENWA_CONTAINER = "openwa-api"
+# Extra SSRF_ALLOWED_HOSTS entries, kept by install_openwa.sh beside its checkout.
+OPENWA_SSRF_FILE = os.path.join(OPENWA_DIR, ".sspl-ssrf-extra-hosts")
+OPENWA_SSRF_MAX = 20
+# A hostname (OpenWA also takes single-label and underscore names); IPs are
+# checked with ipaddress. No scheme, port, path or wildcard: OpenWA never
+# matches such an entry.
+SSRF_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,62})(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,62}))*\.?$")
 
 # The cron block install-tools.sh --cron writes into root's crontab.
 CRON_BEGIN = "# >>> SSPL multi-tenant backups >>>"
@@ -710,6 +719,7 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     MAX_CONTENT_LENGTH=32 * 1024 ** 3,
 )
+
 
 
 def vue_page(name):
@@ -1204,7 +1214,71 @@ def openwa_status():
     ports = [p for p in parts[1:] if p.isdigit()]
     if ports:
         st["port"] = int(ports[0])
+    st["ssrf_allowed"] = _openwa_live_ssrf()
+    st["ssrf_extra"] = openwa_ssrf_extra()
+    st["ssrf_managed"] = _openwa_dir_matches()
     return st
+
+
+def _openwa_live_ssrf():
+    """SSRF_ALLOWED_HOSTS as the running container has it."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", OPENWA_CONTAINER, "--format",
+             "{{range .Config.Env}}{{println .}}{{end}}"],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in out.stdout.splitlines():
+        if line.startswith("SSRF_ALLOWED_HOSTS="):
+            return [h for h in line.split("=", 1)[1].split(",") if h.strip()]
+    return []
+
+
+def _openwa_dir_matches():
+    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", OPENWA_CONTAINER, "--format",
+             '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    d = out.stdout.strip()
+    return not d or os.path.realpath(d) == os.path.realpath(OPENWA_DIR)
+
+
+def openwa_ssrf_extra():
+    """The extra hosts saved by install_openwa.sh (beyond this server's IP)."""
+    try:
+        with open(OPENWA_SSRF_FILE) as f:
+            return [h for h in f.read().strip().split(",") if h]
+    except OSError:
+        return []
+
+
+def clean_ssrf_hosts(text):
+    """Comma- or space-separated hosts to a list, or (None, error)."""
+    hosts = []
+    for h in re.split(r"[\s,]+", str(text or "").strip()):
+        if not h:
+            continue
+        bare = h[1:-1] if h.startswith("[") and h.endswith("]") else h
+        try:
+            # As the URL parser prints it, or OpenWA never matches the entry.
+            h = ipaddress.ip_address(bare).compressed
+        except ValueError:
+            if re.fullmatch(r"[\d.]+", h):
+                return None, f"'{h}': write the IP address in full, e.g. 127.0.0.1"
+            if not SSRF_HOST_RE.match(h):
+                return None, (f"'{h}' is not a hostname or IP address — leave out "
+                              "http://, the port, any path and wildcards")
+            h = h.rstrip(".").lower()
+        if h not in hosts:
+            hosts.append(h)
+    if len(hosts) > OPENWA_SSRF_MAX:
+        return None, f"at most {OPENWA_SSRF_MAX} hosts"
+    return hosts, None
 
 
 def openwa_api_key():
@@ -3130,8 +3204,26 @@ def _install_env(name, data):
         if not WG_SUBNET_RE.fullmatch(subnet):
             return None, None, "tunnel network: a private /24, e.g. 10.99.0.0/24"
         return {"WG_ENDPOINT": ep, "WG_PORT": port, "WG_SUBNET": subnet}, None, None
-    if name == "install_openwa":
-        return {"OPENWA_DIR": OPENWA_DIR, "OPENWA_PORT": str(OPENWA_PORT)}, None, None
+    if name in ("install_openwa", "openwa_ssrf"):
+        # SERVER_IP: the address this panel shows, so the IP users put in the
+        # ERPNext webhook URL is the one allowed (hostname -I order can differ).
+        env = {"OPENWA_DIR": OPENWA_DIR, "OPENWA_PORT": str(OPENWA_PORT), "SERVER_IP": server_ip()}
+        # Without the key the script keeps the saved list (reinstall).
+        if "ssrf_hosts" in data:
+            hosts, err = clean_ssrf_hosts(data.get("ssrf_hosts"))
+            if err:
+                return None, None, err
+            env["SSRF_EXTRA_HOSTS"] = ",".join(hosts)
+        if name == "install_openwa":
+            return env, None, None
+        if "ssrf_hosts" not in data:
+            return None, None, "no hosts given"
+        st = openwa_status()
+        if not st["installed"]:
+            return None, None, "install OpenWA first"
+        if not st["ssrf_managed"]:
+            return None, None, f"OpenWA was installed from another folder than {OPENWA_DIR}; change its hosts there"
+        return env, ["--ssrf-only"], None
 
     # The updater restarts the panel at the end, which would kill its own
     # job — the flag makes it defer the restart until after the job ends.

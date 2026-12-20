@@ -113,11 +113,13 @@ def seed():
             put(BACKUPS / "sites" / site / "full" / ts / f"{ts}-database.sql.gz", "fake backup\n")
             put(BACKUPS / "sites" / site / "db-only" / f"{ts}-database.sql.gz", "fake dump\n")
     put(BACKUPS / "uploads" / "example.sql.gz", "fake upload\n")
+    put(STATE / "openwa" / ".sspl-ssrf-extra-hosts", "erp2.example.test\n")
     put(STATE / "config.json", json.dumps({
         "username": "dev", "password_hash": generate_password_hash("dev"),
         "secret_key": os.urandom(32).hex(),     # kept in the file: logins survive a reload
         "mt_conf": str(STATE / "sspl-mt.conf"), "tools_dir": str(TOOLS),
-        "job_dir": str(STATE / "jobs"), "repo_dir": str(REPO), "server_ip": "192.0.2.10"}))
+        "job_dir": str(STATE / "jobs"), "repo_dir": str(REPO), "server_ip": "192.0.2.10",
+        "openwa_dir": str(STATE / "openwa")}))
     (STATE / "config.json").chmod(0o600)
     put(STATE / ".seeded", "")                  # last: a half-made state is rebuilt
 
@@ -180,6 +182,11 @@ def answer(cmd):
         return "1\n" if sql == "SELECT 1" else f"{POOL['size']}\n{3 << 30}\n52000\n9000000\n"
     if cmd[1] == "inspect":
         if "--format" in cmd:
+            fmt = cmd[cmd.index("--format") + 1]
+            if ".Config.Env" in fmt:
+                return "PATH=/usr/bin\nSSRF_ALLOWED_HOSTS=192.0.2.10,erp2.example.test\n"
+            if "working_dir" in fmt:
+                return f"{STATE / 'openwa'}\n"
             return "true 2785\n"
         mounted = (ERP / "frappe_docker" / "overrides" / "compose.sspl-db.yaml").is_file()
         return json.dumps([{"Mounts": [{"Destination": "/etc/mysql/conf.d"}] if mounted else [],
