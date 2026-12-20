@@ -35,7 +35,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying app.py is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-12-20.1"
+PANEL_VERSION = "2026-12-20.2"
 FEATURES = ("ERP Next Installation suite page with rclone cloud backup setup "
             "covering full and DB-only backups, console-style terminal whose log "
             "is downloadable and whose past runs are browsable, whole-folder "
@@ -547,7 +547,11 @@ def openwa_status():
         st["port"] = int(ports[0])
     st["ssrf_allowed"] = _openwa_live_ssrf()
     st["ssrf_extra"] = openwa_ssrf_extra()
-    st["ssrf_managed"] = _openwa_dir_matches()
+    workdir = _openwa_workdir()
+    st["ssrf_managed"] = _openwa_dir_matches(workdir)
+    # Where it really runs from and where the panel looks: the notice names both.
+    st["ssrf_dir"] = workdir or ""
+    st["ssrf_panel_dir"] = OPENWA_DIR
     # What install_openwa.sh writes: this server's IP, then the extras.
     st["ssrf_server_ip"] = openwa_server_ip()
     expected, _ = clean_ssrf_hosts(",".join([openwa_server_ip()] + st["ssrf_extra"]))
@@ -577,12 +581,18 @@ def _openwa_live_ssrf():
     return []
 
 
-def _openwa_dir_matches():
-    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+def _openwa_workdir():
+    """The folder openwa-api was started from (compose label): "" if unknown,
+    None if docker cannot be asked."""
     d = _openwa_inspect('{{index .Config.Labels "com.docker.compose.project.working_dir"}}')
+    return None if d is None else d.strip()
+
+
+def _openwa_dir_matches(d=None):
+    """Was OpenWA installed from OPENWA_DIR? Only then can the panel change its hosts."""
+    d = _openwa_workdir() if d is None else d
     if d is None:
         return False
-    d = d.strip()
     return not d or os.path.realpath(d) == os.path.realpath(OPENWA_DIR)
 
 
@@ -2976,10 +2986,13 @@ function ssrfHtml(ow){
     <div class="note" style="margin-left:0">This server's IP (${esc(ow.ssrf_server_ip)}) is always on the list, for ERPNext.
       The list also applies to media fetched by URL, so keep it short.</div>
     <div style="font-size:13px;margin-top:6px">Effective in the container: <code>SSRF_ALLOWED_HOSTS=${esc(eff)}</code> `
-    + (ow.running ? (ssrfMatches(ow) ? '<span class="badge ok">matches the saved list</span>'
+    + (ow.running && ow.ssrf_managed ? (ssrfMatches(ow) ? '<span class="badge ok">matches the saved list</span>'
                                      : '<span class="badge miss">differs from the saved list</span>') : '') + `</div>`;
   if (!ow.ssrf_managed) {
-    return h + `<div class="note" style="margin-left:0;color:var(--warn)">OpenWA was installed from another folder, so the panel cannot change its hosts.</div></div>`;
+    return h + `<div class="note" style="margin-left:0;color:var(--warn)">OpenWA runs from
+      <code>${esc(ow.ssrf_dir || 'another folder')}</code>, not <code>${esc(ow.ssrf_panel_dir)}</code>, so the panel
+      cannot change its hosts. To manage it here, add <code>"openwa_dir": "${esc(ow.ssrf_dir || '<folder>')}"</code>
+      to <code>/opt/sspl-admin/config.json</code> and run <code>sudo systemctl restart sspl-admin</code>.</div></div>`;
   }
   return h + `<div class="ssrf-chips" id="ssrf-chips"></div>
     <div id="ssrf-notes"></div><div id="ssrf-broad"></div>
