@@ -35,6 +35,7 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
@@ -54,7 +55,7 @@ from werkzeug.utils import secure_filename
 # think it is. Copying the files is not enough — the service must be restarted
 # for a new version to take effect. Bump this whenever app.py gains something
 # visible; FEATURES lists what that version should show.
-PANEL_VERSION = "2026-12-20.mt21"
+PANEL_VERSION = "2026-12-20.mt22"
 FEATURES = ("Multi-tenant panel: sites list with per-site backup, DB backup, "
             "migrate, uninstall app and drop; Create site with app picker; "
             "per-site backup browser and guarded per-site restore (also from "
@@ -720,6 +721,56 @@ app.config.update(
     MAX_CONTENT_LENGTH=32 * 1024 ** 3,
 )
 
+
+@app.before_request
+def same_origin_only():
+    """Refuse state-changing requests sent from another page (CSRF).
+
+    SameSite=Lax is not enough here: the ERP tenants share this server's IP
+    (other ports) and often its parent domain, so to the browser they are the
+    *same site* and the session cookie rides along with a form posted from a
+    tenant's web page. Every POST handler also accepts an empty body, so such
+    a form could start an update, a rollback or an install.
+
+    The panel's own pages always send Origin (and Sec-Fetch-Site) on POST, and
+    nginx in front of the panel passes the Host header through unchanged, so
+    host:port is compared and the scheme is not (nginx may end TLS). Requests
+    with neither header (curl, scripts) pass: they carry no browser cookies."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    site = request.headers.get("Sec-Fetch-Site")
+    if site is not None and site not in ("same-origin", "none"):
+        return _cross_origin_refused()
+    origin = request.headers.get("Origin")
+    if origin is None:
+        ref = request.headers.get("Referer")
+        origin = ref if ref else None
+    if origin is not None:
+        if origin == "null":
+            return _cross_origin_refused()
+        netloc = urllib.parse.urlsplit(origin).netloc.lower()
+        if netloc != request.host.lower():
+            return _cross_origin_refused()
+    return None
+
+
+def client_addr():
+    """The browser's address. Behind the panel's own nginx (panel domain) the
+    peer is 127.0.0.1 and nginx sends the real one as X-Real-IP; from anyone
+    else that header is ignored, since a client can send it too."""
+    peer = request.remote_addr or ""
+    if peer in ("127.0.0.1", "::1"):
+        return request.headers.get("X-Real-IP", peer)[:64]
+    return peer
+
+
+def _cross_origin_refused():
+    print(f"Refused cross-origin {request.method} {request.path} from {client_addr()} "
+          f"(Origin: {request.headers.get('Origin')}, Sec-Fetch-Site: "
+          f"{request.headers.get('Sec-Fetch-Site')})", flush=True)
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "refused: the request came from another page"}), 403
+    return "Refused: the request came from another page.", 403
 
 
 def vue_page(name):
@@ -2399,16 +2450,59 @@ def api_db_memory_persist():
                                f"(buffer pool {st['h']['live']}). Old compose file: {backup}"})
 
 
+# Failed logins per client address (behind the panel's nginx, X-Real-IP; see
+# client_addr). Per address, so a scanner hitting a public panel domain locks
+# out only itself; the global ceiling is a backstop against many addresses.
+# The sleep alone does not slow guessing: the server answers requests in parallel.
+LOGIN_FAIL_WINDOW = 15 * 60
+LOGIN_FAIL_MAX = 10          # one address
+LOGIN_FAIL_GLOBAL = 200      # all addresses together
+_login_fails = {}            # address -> [monotonic times]
+_login_lock = threading.Lock()
+
+
+def _login_blocked(addr):
+    """Seconds to wait before this address may try again, or 0."""
+    now = time.monotonic()
+    with _login_lock:
+        for k in list(_login_fails):
+            _login_fails[k] = [t for t in _login_fails[k] if now - t < LOGIN_FAIL_WINDOW]
+            if not _login_fails[k]:
+                del _login_fails[k]
+        mine = _login_fails.get(addr, [])
+        every = sorted(t for v in _login_fails.values() for t in v)
+        if len(mine) >= LOGIN_FAIL_MAX:
+            return int(LOGIN_FAIL_WINDOW - (now - mine[0])) + 1
+        if len(every) >= LOGIN_FAIL_GLOBAL:
+            return int(LOGIN_FAIL_WINDOW - (now - every[0])) + 1
+        return 0
+
+
+def _login_failed(addr):
+    with _login_lock:
+        _login_fails.setdefault(addr, []).append(time.monotonic())
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error = None
     if request.method == "POST":
+        addr = client_addr()
+        wait = _login_blocked(addr)
+        if wait:
+            print(f"Login refused for {addr}: too many failed logins in the last "
+                  f"{LOGIN_FAIL_WINDOW // 60} minutes", flush=True)
+            return render_template("login.html", version=PANEL_VERSION,
+                                   error=f"Too many failed logins. Try again in {wait // 60 + 1} minutes."), 429
         user = request.form.get("username", "")
         pw = request.form.get("password", "")
         if user == CONFIG["username"] and check_password_hash(CONFIG["password_hash"], pw):
+            session.clear()
             session["user"] = user
             return redirect(url_for("index"))
-        time.sleep(1)  # slow down guessing
+        _login_failed(addr)
+        print(f"Failed login for {user[:64]!r} from {addr}", flush=True)
+        time.sleep(1)
         error = "Invalid username or password"
     return render_template("login.html", error=error, version=PANEL_VERSION)
 
@@ -2933,7 +3027,7 @@ def api_ssh_open():
             return jsonify({"error": f"could not start ssh: {e}"}), 500
         sid = secrets.token_urlsafe(24)
         _ssh[sid] = s
-    print(f"SSH terminal: {session['user']} from {request.remote_addr} to {user}@{name} ({ip})", flush=True)
+    print(f"SSH terminal: {session['user']} from {client_addr()} to {user}@{name} ({ip})", flush=True)
     return jsonify({"id": sid})
 
 

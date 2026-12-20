@@ -1454,6 +1454,8 @@ server {
         proxy_pass $s://127.0.0.1:$p;
         proxy_http_version 1.1;
         proxy_set_header Host \$http_host;
+        # The real client, for the panel's audit lines (failed logins, SSH).
+        proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header Connection "";
         # Backups up and down, and live output: straight through.
         proxy_buffering off;
