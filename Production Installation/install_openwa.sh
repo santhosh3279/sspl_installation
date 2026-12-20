@@ -13,8 +13,12 @@
 #                $OPENWA_DIR/.sspl-ssrf-extra-hosts; unset keeps the saved list, empty clears it.
 #
 # Options:
-#   --ssrf-only  only rewrite the allowed hosts and recreate the container (no git pull,
-#                no image pull). OpenWA must already be installed from $OPENWA_DIR.
+#   --ssrf-only  only change the SSRF_ALLOWED_HOSTS line of docker-compose.override.yml
+#                (backed up first, every other line kept), recreate the container (no git
+#                pull, no image pull), wait for /api/health and check the value the container
+#                really has. OpenWA reads the list only at start and `docker restart` keeps the
+#                old env, so the container is recreated; linked WhatsApp sessions drop briefly.
+#                OpenWA must already be installed from $OPENWA_DIR.
 #
 # The first boot generates the admin API key and stores it at
 # /app/data/.api-key inside the openwa-api container. This script never
@@ -47,7 +51,7 @@ clean_hosts() {
     local h out="" list
     read -ra list <<< "${1//,/ }"   # read -a: no glob expansion of a stray *
     for h in "${list[@]}"; do
-        h="${h#[}"; h="${h%]}"
+        h="${h#[}"; h="${h%]}"; h="${h,,}"
         case "$h" in
             *[!A-Za-z0-9._:-]*|-*|.*) err "SSRF host '$h': a hostname or IP address only (no http://, port, path or *)" ;;
         esac
@@ -113,21 +117,107 @@ else
     fi
 fi
 
-if [ "$SAVE_EXTRA" -eq 1 ]; then
+# Saved only once the override holds the new list, so the panel's saved list never
+# runs ahead of what OpenWA was given.
+save_extra() {
+    [ "$SAVE_EXTRA" -eq 1 ] || return 0
     if [ -n "$EXTRA_HOSTS" ]; then
         echo "$EXTRA_HOSTS" > "$EXTRA_FILE"
     else
         rm -f "$EXTRA_FILE"
     fi
-fi
+}
 ALLOWED=$(clean_hosts "$SERVER_IP,$EXTRA_HOSTS") || exit 1
 echo "Allowed webhook hosts: $ALLOWED"
 
 # ──────────────────────────────────────────────────────────── compose override
+OVERRIDE="$OPENWA_DIR/docker-compose.override.yml"
+
+if [ "$SSRF_ONLY" -eq 1 ]; then
+    # Change only the SSRF_ALLOWED_HOSTS entry of openwa-api's environment (insert it
+    # if missing); every other line and comment stays. Backup first, then an atomic
+    # rename of a temp file in the same folder.
+    step "Updating SSRF_ALLOWED_HOSTS in $OVERRIDE"
+    backup="$OVERRIDE.bak.$(date +%Y%m%d_%H%M%S)"
+    cp -p "$OVERRIDE" "$backup"
+    echo "Backup: $backup"
+    # Keep the five newest backups.
+    ls -1t "$OVERRIDE".bak.* 2>/dev/null | tail -n +6 | while read -r old; do rm -f -- "$old"; done
+    python3 - "$OVERRIDE" "$ALLOWED" <<'PYEOF'
+import os, re, sys, tempfile
+path, value = sys.argv[1], sys.argv[2]
+lines = open(path).read().splitlines(keepends=True)
+if lines and not lines[-1].endswith("\n"):
+    lines[-1] += "\n"
+ind = lambda l: len(l) - len(l.lstrip(" "))
+skip = lambda l: not l.strip() or l.lstrip().startswith("#")
+svc = next((i for i, l in enumerate(lines) if re.match(r"\s*openwa-api:\s*(#.*)?$", l)), None)
+if svc is None:
+    sys.exit("no openwa-api service in " + path)
+end = next((j for j in range(svc + 1, len(lines))
+            if not skip(lines[j]) and ind(lines[j]) <= ind(lines[svc])), len(lines))
+done = False
+for j in range(svc + 1, end):
+    m = re.match(r"(\s*-\s*)SSRF_ALLOWED_HOSTS=", lines[j])
+    if m:
+        lines[j] = f"{m.group(1)}SSRF_ALLOWED_HOSTS={value}\n"
+        done = True
+        break
+    m = re.match(r"(\s*)SSRF_ALLOWED_HOSTS\s*:", lines[j])
+    if m:
+        lines[j] = f'{m.group(1)}SSRF_ALLOWED_HOSTS: "{value}"\n'
+        done = True
+        break
+if not done:
+    env = next((j for j in range(svc + 1, end)
+                if re.match(r"\s*environment:\s*(#.*)?$", lines[j])), None)
+    if env is None:
+        pad = " " * (ind(lines[svc]) + 2)
+        lines[svc + 1:svc + 1] = [f"{pad}environment:\n", f"{pad}  - SSRF_ALLOWED_HOSTS={value}\n"]
+    else:
+        nxt = next((j for j in range(env + 1, end) if not skip(lines[j])), None)
+        if nxt is not None and ind(lines[nxt]) > ind(lines[env]) and not lines[nxt].lstrip().startswith("-"):
+            sys.exit("openwa-api environment is a map without SSRF_ALLOWED_HOSTS; add it by hand")
+        pad = " " * (ind(lines[env]) + 2)
+        lines.insert(env + 1, f"{pad}- SSRF_ALLOWED_HOSTS={value}\n")
+st = os.stat(path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".override.")
+with os.fdopen(fd, "w") as f:
+    f.writelines(lines)
+os.chmod(tmp, st.st_mode & 0o7777)
+os.chown(tmp, st.st_uid, st.st_gid) if os.geteuid() == 0 else None
+os.replace(tmp, path)
+PYEOF
+    save_extra
+    echo "Saved: SSRF_ALLOWED_HOSTS=$ALLOWED"
+
+    # The env changed, so compose recreates the container. The API key and the
+    # WhatsApp sessions live in volumes and survive; linked sessions reconnect.
+    step "Recreating the OpenWA container"
+    cd "$OPENWA_DIR"
+    docker compose up -d --no-build openwa-api
+    echo "Waiting for http://127.0.0.1:$OPENWA_PORT/api/health ..."
+    healthy=0
+    for _ in $(seq 1 45); do
+        if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$OPENWA_PORT/api/health" 2>/dev/null; then
+            healthy=1; break
+        fi
+        sleep 2
+    done
+    [ "$healthy" -eq 1 ] || err "OpenWA did not answer /api/health within 90 s — check: docker logs $CONTAINER"
+    echo "Restarted: /api/health answers."
+    effective=$(docker exec "$CONTAINER" printenv SSRF_ALLOWED_HOSTS 2>/dev/null || true)
+    echo "Effective value in the container: ${effective:-<empty>}"
+    [ "$effective" = "$ALLOWED" ] \
+        || err "the container has '$effective', expected '$ALLOWED' — check $OVERRIDE"
+    step "OpenWA allowed hosts updated: saved, restarted, effective value matches"
+    exit 0
+fi
+
 # Run the published image instead of building from source, expose it on the
 # LAN, and allow the dashboard over plain HTTP.
 step "Writing docker-compose.override.yml"
-cat > "$OPENWA_DIR/docker-compose.override.yml" <<EOF
+cat > "$OVERRIDE" <<EOF
 # Written by sspl_installation/Production Installation/install_openwa.sh
 services:
   openwa-api:
@@ -141,19 +231,7 @@ services:
       # extra hosts set in the Admin Panel (saved in .sspl-ssrf-extra-hosts)
       - SSRF_ALLOWED_HOSTS=${ALLOWED}
 EOF
-
-if [ "$SSRF_ONLY" -eq 1 ]; then
-    # The env changed, so compose recreates the container. The API key and the
-    # WhatsApp sessions live in volumes and survive.
-    step "Recreating the OpenWA container"
-    cd "$OPENWA_DIR"
-    docker compose up -d --no-build openwa-api
-    sleep 3
-    [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = "true" ] \
-        || err "OpenWA did not come back up — check: docker logs $CONTAINER"
-    step "OpenWA allowed hosts updated"
-    exit 0
-fi
+save_extra
 
 # ──────────────────────────────────────────────────────────── start
 step "Pulling image and starting containers"
